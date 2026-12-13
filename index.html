@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Photo to Drive</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<meta name="theme-color" content="#0f6cbd">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="To Drive">
+<style>
+  :root{--blue:#0f6cbd;--bg:#f4f6f8;--ink:#14202b;--mut:#5b6b7a;--ok:#1a7f37;--err:#c62828}
+  @media (prefers-color-scheme:dark){:root{--bg:#10171e;--ink:#eaf0f5;--mut:#93a3b3}}
+  *{box-sizing:border-box}
+  body{margin:0;font:17px/1.4 -apple-system,system-ui,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--ink);
+    min-height:100dvh;display:flex;flex-direction:column;padding:env(safe-area-inset-top) 16px env(safe-area-inset-bottom)}
+  header{display:flex;justify-content:space-between;align-items:center;padding:14px 0;gap:8px}
+  h1{font-size:19px;margin:0}
+  #who{font-size:13px;color:var(--mut);text-align:right}
+  #who button{background:none;border:0;color:var(--blue);font:inherit;padding:0;margin-left:8px;cursor:pointer}
+  main{flex:1;display:flex;flex-direction:column;gap:14px;padding-bottom:16px}
+  #preview{flex:1;min-height:200px;border-radius:16px;background:#0002;display:flex;align-items:center;justify-content:center;overflow:hidden;color:var(--mut)}
+  #preview img{width:100%;height:100%;object-fit:contain}
+  .btn{display:block;width:100%;border:0;border-radius:14px;padding:18px;font:600 18px inherit;font-family:inherit;text-align:center;cursor:pointer;color:#fff;background:var(--blue)}
+  .btn.alt{background:transparent;color:var(--blue);border:2px solid var(--blue)}
+  .btn:disabled{opacity:.45}
+  #status{min-height:24px;text-align:center;font-size:15px;color:var(--mut)}
+  #status.ok{color:var(--ok)} #status.err{color:var(--err)}
+  #bar{height:6px;border-radius:3px;background:#0002;overflow:hidden;display:none}
+  #bar i{display:block;height:100%;width:0;background:var(--blue);transition:width .15s}
+  input[type=file]{display:none}
+  textarea{width:100%;min-height:150px;border-radius:14px;border:1px solid #0003;padding:12px;font:16px/1.4 inherit;font-family:inherit;background:#fff;color:#14202b;resize:vertical}
+  #keepRow{font-size:15px;color:var(--mut);text-align:center}
+</style>
+</head>
+<body>
+<header>
+  <h1>Photo to Drive</h1>
+  <div id="who"></div>
+</header>
+<main>
+  <div id="preview"><span>No photo yet</span></div>
+  <div id="bar"><i></i></div>
+  <div id="status"></div>
+  <button class="btn alt" id="read" style="display:none" disabled>Read handwriting</button>
+  <textarea id="notes" placeholder="Handwriting text appears here. You can edit it before saving." style="display:none"></textarea>
+  <label id="keepRow" style="display:none"><input type="checkbox" id="keepPhoto" checked> Also save the photo</label>
+  <button class="btn" id="signin" style="display:none">Connect Google Drive</button>
+  <label class="btn" id="takeLbl" style="display:none">Take photo
+    <input type="file" id="cam" accept="image/*" capture="environment">
+  </label>
+  <button class="btn" id="upload" style="display:none" disabled>Save to Google Drive</button>
+  <label class="btn alt" id="pickLbl" style="display:none">Choose from library
+    <input type="file" id="pick" accept="image/*">
+  </label>
+</main>
+
+<script src="config.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script src="https://accounts.google.com/gsi/client" async defer></script>
+<script>
+const cfg = window.APP_CONFIG;
+const SCOPE = "https://www.googleapis.com/auth/drive.file";
+const API = "https://www.googleapis.com/drive/v3";
+const DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+const $ = id => document.getElementById(id);
+let file = null, previewUrl = null, tok = null, tokExp = 0, tokenClient = null;
+
+function setStatus(t, cls){ const s=$("status"); s.textContent=t||""; s.className=cls||""; }
+function setBar(p){ const b=$("bar"); b.style.display = p==null ? "none":"block"; if(p!=null) b.firstElementChild.style.width=(p*100)+"%"; }
+
+/* ---------- Google sign-in (token valid ~1 hour) ---------- */
+function loadTok(){
+  try { const t = JSON.parse(localStorage.getItem("gd_tok") || "null"); if (t && t.exp > Date.now() + 60000) { tok = t.v; tokExp = t.exp; } } catch(_){}
+}
+function connected(){ return !!tok && tokExp > Date.now() + 60000; }
+function getToken(){
+  return new Promise((res, rej) => {
+    if (connected()) return res(tok);
+    if (!tokenClient) return rej(new Error("Google sign-in is still loading. Try again."));
+    tokenClient.callback = r => {
+      if (r.error) return rej(new Error(r.error_description || r.error));
+      tok = r.access_token; tokExp = Date.now() + (r.expires_in || 3600) * 1000;
+      try { localStorage.setItem("gd_tok", JSON.stringify({ v: tok, exp: tokExp })); } catch(_){}
+      res(tok);
+    };
+    tokenClient.error_callback = e => rej(new Error(e.type === "popup_closed" ? "Sign-in cancelled" : (e.message || e.type || "Sign-in failed")));
+    tokenClient.requestAccessToken({ prompt: "" });
+  });
+}
+
+function render(){
+  const ready = connected() || !!tokenClient; // show tools once Google is ready
+  $("signin").style.display = connected() ? "none" : "block";
+  $("takeLbl").style.display = $("upload").style.display = $("pickLbl").style.display =
+    $("read").style.display = $("notes").style.display = $("keepRow").style.display = "block";
+  $("who").innerHTML = connected() ? 'Connected <button id="key">Key</button><button id="out">Disconnect</button>' : '<button id="key">Key</button>';
+  $("key").onclick = () => askKey(true);
+  if (connected()) $("out").onclick = () => {
+    try { google.accounts.oauth2.revoke(tok, () => {}); } catch(_){}
+    tok = null; tokExp = 0; try { localStorage.removeItem("gd_tok"); } catch(_){}
+    render();
+  };
+  $("upload").disabled = !file && !$("notes").value.trim();
+  $("read").disabled = !file;
+}
+
+$("signin").onclick = async () => {
+  try { await getToken(); setStatus("Connected to Google Drive.", "ok"); } catch(e){ setStatus(e.message, "err"); }
+  render();
+};
+
+function init(){
+  if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(()=>{});
+  if (cfg.googleClientId.startsWith("PASTE")) { setStatus("Set googleClientId in config.js first.", "err"); render(); return; }
+  loadTok();
+  const t = setInterval(() => {
+    if (window.google && google.accounts && google.accounts.oauth2) {
+      clearInterval(t);
+      tokenClient = google.accounts.oauth2.initTokenClient({ client_id: cfg.googleClientId, scope: SCOPE, callback: () => {} });
+      render();
+    }
+  }, 150);
+  render();
+}
+
+/* ---------- photo ---------- */
+function onPhoto(f){
+  if (!f) return;
+  file = f;
+  if (previewUrl) URL.revokeObjectURL(previewUrl);
+  previewUrl = URL.createObjectURL(f);
+  $("preview").innerHTML = ""; const img = new Image(); img.src = previewUrl; $("preview").appendChild(img);
+  $("notes").value = "";
+  setStatus((f.size/1048576).toFixed(1) + " MB ready"); setBar(null); render();
+}
+$("cam").onchange = e => { onPhoto(e.target.files[0]); e.target.value = ""; };
+$("pick").onchange = e => { onPhoto(e.target.files[0]); e.target.value = ""; };
+$("notes").oninput = render;
+
+function fileName(f){
+  const d = new Date(), p = n => String(n).padStart(2,"0");
+  const ext = (f.type.split("/")[1] || "jpg").replace("jpeg","jpg");
+  return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}.${ext}`;
+}
+
+/* ---------- Google Drive ---------- */
+async function gErr(r){
+  try { const j = await r.json(); return (j.error && (j.error.message || j.error)) || r.status; } catch(_){ return r.status + " " + r.statusText; }
+}
+async function folderOk(tk, id){
+  const r = await fetch(`${API}/files/${id}?fields=trashed`, { headers: { Authorization: "Bearer " + tk } });
+  return r.ok && !(await r.json()).trashed;
+}
+async function findOrCreate(tk, name, parent){
+  const q = `name='${name.replace(/\\/g,"\\\\").replace(/'/g,"\\'")}' and mimeType='application/vnd.google-apps.folder' and '${parent}' in parents and trashed=false`;
+  const r = await fetch(`${API}/files?q=${encodeURIComponent(q)}&fields=files(id)&spaces=drive`, { headers: { Authorization: "Bearer " + tk } });
+  if (!r.ok) throw new Error(await gErr(r));
+  const j = await r.json();
+  if (j.files && j.files.length) return j.files[0].id;
+  const c = await fetch(`${API}/files?fields=id`, { method: "POST",
+    headers: { Authorization: "Bearer " + tk, "Content-Type": "application/json" },
+    body: JSON.stringify({ name, mimeType: "application/vnd.google-apps.folder", parents: [parent] }) });
+  if (!c.ok) throw new Error(await gErr(c));
+  return (await c.json()).id;
+}
+async function ensureFolder(tk, path){
+  let parent = "root", acc = "";
+  for (const name of path.split("/").filter(Boolean)){
+    acc += "/" + name; const key = "gd_f_" + acc;
+    let id = null; try { id = localStorage.getItem(key); } catch(_){}
+    if (id && !(await folderOk(tk, id))) id = null;
+    if (!id){ id = await findOrCreate(tk, name, parent); try { localStorage.setItem(key, id); } catch(_){} }
+    parent = id;
+  }
+  return parent;
+}
+function xhr(method, url, headers, body, onprog){
+  return new Promise((res, rej) => {
+    const x = new XMLHttpRequest(); x.open(method, url);
+    for (const k in headers) x.setRequestHeader(k, headers[k]);
+    if (onprog) x.upload.onprogress = e => e.lengthComputable && onprog(e.loaded / e.total);
+    x.onload = () => res(x); x.onerror = () => rej(new Error("Network error"));
+    x.send(body);
+  });
+}
+function xErr(x){ try { const j = JSON.parse(x.responseText); return (j.error && (j.error.message || j.error)) || x.status; } catch(_){ return x.status; } }
+async function uploadDrive(tk, folderId, name, blob){
+  const init = await xhr("POST", "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id",
+    { Authorization: "Bearer " + tk, "Content-Type": "application/json; charset=UTF-8", "X-Upload-Content-Type": blob.type || "application/octet-stream" },
+    JSON.stringify({ name, parents: [folderId] }));
+  if (init.status !== 200) throw new Error(xErr(init));
+  const loc = init.getResponseHeader("Location");
+  if (!loc) throw new Error("Drive did not return an upload address");
+  const put = await xhr("PUT", loc, {}, blob, setBar);
+  if (put.status < 200 || put.status > 299) throw new Error(xErr(put));
+  setBar(1);
+}
+
+/* ---------- handwriting (Gemini) + Word note ---------- */
+function askKey(force){
+  let k = null; try { k = localStorage.getItem("gemini_key"); } catch(_){}
+  if (!k || force) {
+    k = (prompt("Paste your Gemini API key (stored only on this phone):", k || "") || "").trim();
+    if (k) try { localStorage.setItem("gemini_key", k); } catch(_){}
+  }
+  return k;
+}
+async function toJpegB64(f){
+  const bmp = await createImageBitmap(f);
+  const sc = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
+  const c = document.createElement("canvas"); c.width = Math.round(bmp.width*sc); c.height = Math.round(bmp.height*sc);
+  c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
+  return c.toDataURL("image/jpeg", 0.85).split(",")[1];
+}
+$("read").onclick = async () => {
+  const key = askKey(false); if (!key) return;
+  $("read").disabled = true; setStatus("Reading handwriting…"); setBar(null);
+  try {
+    const b64 = await toJpegB64(file);
+    const model = cfg.geminiModel || "gemini-2.5-flash";
+    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(key)}`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ contents: [{ parts: [
+        { text: "Transcribe the handwriting in this photo exactly as written, in its original language. Keep line breaks. Write [?] for words you cannot read. Return only the transcribed text, with no commentary." },
+        { inline_data: { mime_type: "image/jpeg", data: b64 } } ] }] }) });
+    const j = await r.json();
+    if (!r.ok) throw new Error((j.error && j.error.message) || r.status);
+    const t = ((j.candidates || [])[0]?.content?.parts || []).map(p => p.text || "").join("").trim();
+    if (!t) throw new Error("No text found in the photo");
+    $("notes").value = t; setStatus("Check the text, then save.", "ok");
+  } catch(e){ setStatus("Could not read: " + e.message, "err"); }
+  render();
+};
+async function makeDocx(text, title){
+  const esc = s => s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+  const body = [`<w:p><w:r><w:rPr><w:b/><w:sz w:val="32"/></w:rPr><w:t>${esc(title)}</w:t></w:r></w:p>`]
+    .concat(text.split(/\r?\n/).map(l => `<w:p><w:r><w:t xml:space="preserve">${esc(l)}</w:t></w:r></w:p>`)).join("");
+  const z = new JSZip();
+  z.file("[Content_Types].xml", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>');
+  z.file("_rels/.rels", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>');
+  z.file("word/document.xml", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>' + body + '</w:body></w:document>');
+  return z.generateAsync({ type: "blob", mimeType: DOCX });
+}
+
+/* ---------- save ---------- */
+$("upload").onclick = async () => {
+  const text = $("notes").value.trim();
+  const savePhoto = !!file && ($("keepPhoto").checked || !text);
+  if (!savePhoto && !text) return;
+  $("upload").disabled = true; setStatus("Connecting…");
+  try {
+    const tk = await getToken(); // first, so the sign-in popup is allowed
+    setStatus("Saving…"); setBar(0);
+    const stamp = file ? fileName(file) : fileName({ type: "image/jpeg" });
+    const base = stamp.replace(/\.[^.]+$/, "");
+    if (savePhoto) await uploadDrive(tk, await ensureFolder(tk, cfg.folder), stamp, file);
+    if (text) {
+      setBar(0);
+      const doc = await makeDocx(text, "Handwritten note " + base.replace("_", " "));
+      await uploadDrive(tk, await ensureFolder(tk, cfg.notesFolder || "Handwritten Notes"), base + ".docx", doc);
+    }
+    setStatus("Saved to Google Drive ✓", "ok");
+    file = null; $("notes").value = ""; $("preview").innerHTML = "<span>No photo yet</span>";
+    setTimeout(() => setBar(null), 800);
+  } catch(e){ setBar(null); setStatus("Save failed: " + e.message, "err"); }
+  render();
+};
+
+init();
+</script>
+</body>
+</html>
